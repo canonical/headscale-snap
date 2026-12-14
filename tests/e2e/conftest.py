@@ -3,11 +3,13 @@
 """Pytest setup for the local Headscale, DERP, and Tailscale topology."""
 
 import json
+import logging
 import os
 import re
 import subprocess
 import tempfile
 import time
+import urllib.request
 from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +33,20 @@ PRODUCTS = {
 }
 KEEP_ENV = os.environ.get("KEEP_ENV") == "1"
 REUSE_ENV = os.environ.get("REUSE_ENV") == "1"
+
+# Channel upgrade scenario, see test_upgrade.py. Setting HEADSCALE_UPGRADE_RISK
+# installs Headscale from the first track in HEADSCALE_UPGRADE_TRACKS and lets the
+# test refresh it through the remaining tracks, one at a time, on that risk level.
+UPGRADE_RISKS = ("stable", "candidate", "beta", "edge")
+UPGRADE_RISK = os.environ.get("HEADSCALE_UPGRADE_RISK", "")
+# Optional: a locally built Headscale snap that replaces the store channel of the
+# last track, so a pull request tests the upgrade into its own build.
+UPGRADE_SNAP = os.environ.get("HEADSCALE_UPGRADE_SNAP", "")
+UPGRADE_TRACKS = tuple(
+    track.strip()
+    for track in os.environ.get("HEADSCALE_UPGRADE_TRACKS", "0.27,0.28,0.29").split(",")
+    if track.strip()
+)
 
 
 @dataclass
@@ -519,7 +535,78 @@ def configure_ssh(project: str, private_dir: Path) -> None:
         push(project, host, str(public), "/root/.ssh/authorized_keys", "0600")
 
 
+def upgrade_channel(track: str) -> str:
+    """Return the channel of ``track`` for the channel upgrade scenario."""
+    if UPGRADE_RISK not in UPGRADE_RISKS:
+        pytest.fail(f"HEADSCALE_UPGRADE_RISK must be one of {', '.join(UPGRADE_RISKS)}")
+    if len(UPGRADE_TRACKS) < 2 or not all(
+        re.fullmatch(r"\d+\.\d+", name) for name in UPGRADE_TRACKS
+    ):
+        pytest.fail("HEADSCALE_UPGRADE_TRACKS must list at least two X.Y tracks, oldest first")
+    if UPGRADE_SNAP and not (Path(UPGRADE_SNAP).is_absolute() and Path(UPGRADE_SNAP).is_file()):
+        pytest.fail("HEADSCALE_UPGRADE_SNAP must be the absolute path of an existing snap file")
+    return f"{track}/{UPGRADE_RISK}"
+
+
+def store_releases(snap: str) -> dict[tuple[str, str, str], str]:
+    """Return the version released per (track, risk, architecture) in the Snap Store."""
+    request = urllib.request.Request(
+        f"https://api.snapcraft.io/v2/snaps/info/{snap}?fields=version",
+        headers={"Snap-Device-Series": "16"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        payload = json.load(response)
+    return {
+        (
+            entry["channel"]["track"],
+            entry["channel"]["risk"],
+            entry["channel"]["architecture"],
+        ): entry["version"]
+        for entry in payload["channel-map"]
+    }
+
+
+def channel_version(
+    releases: dict[tuple[str, str, str], str], track: str, risk: str, architecture: str
+) -> str | None:
+    """Return the version ``snap install --channel=track/risk`` would install, if any.
+
+    A channel with no release of its own follows the next more stable one in the
+    same track, so 0.27/beta installs what is in 0.27/candidate or 0.27/stable. It
+    never follows a less stable one: 0.29/stable is empty while only 0.29/edge has
+    a release.
+    """
+    for candidate in reversed(UPGRADE_RISKS[: UPGRADE_RISKS.index(risk) + 1]):
+        version = releases.get((track, candidate, architecture))
+        if version:
+            return version
+    return None
+
+
+def check_upgrade_releases() -> None:
+    """Fail before any infrastructure is created if a channel on the path is empty."""
+    architecture = run(["dpkg", "--print-architecture"]).stdout.strip()
+    releases = store_releases("headscale")
+    tracks = UPGRADE_TRACKS[:-1] if UPGRADE_SNAP else UPGRADE_TRACKS
+    versions = {
+        track: channel_version(releases, track, UPGRADE_RISK, architecture) for track in tracks
+    }
+    missing = [f"{track}/{UPGRADE_RISK}" for track, version in versions.items() if not version]
+    if missing:
+        pytest.fail(
+            f"No headscale release for {architecture} in: {', '.join(missing)}. "
+            "Release to these channels first, or run the upgrade test on another risk level."
+        )
+    path = [f"{track}/{UPGRADE_RISK} ({version})" for track, version in versions.items()]
+    if UPGRADE_SNAP:
+        path.append(f"{UPGRADE_TRACKS[-1]} ({UPGRADE_SNAP})")
+    logging.getLogger(__name__).info("upgrade path: %s", " -> ".join(path))
+
+
 def get_snap_artifact(snap: str) -> SnapArtifact:
+    if snap == "headscale" and UPGRADE_RISK:
+        return SnapArtifact(path=snap, channel=upgrade_channel(UPGRADE_TRACKS[0]))
+
     path_from_env = os.environ.get(f"{snap.upper()}_TEST_SNAP")
     if path_from_env:
         if not Path(path_from_env).is_absolute():
@@ -549,6 +636,8 @@ def artifacts() -> Generator[dict[str, SnapArtifact], None, None]:
     derper = get_snap_artifact("derper")
     tailscale = get_snap_artifact("tailscale")
     headscale = get_snap_artifact("headscale")
+    if UPGRADE_RISK:
+        check_upgrade_releases()
 
     yield {
         "derper": derper,

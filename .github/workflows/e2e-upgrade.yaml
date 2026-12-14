@@ -1,0 +1,90 @@
+name: End-to-end channel upgrade test
+
+# Installs headscale from the first track, then refreshes it through the other
+# tracks one at a time and repeats the end-to-end checks after every refresh.
+#
+# On a pull request the last track is the snap built from the pull request, and
+# the earlier tracks come from their edge channels. A manual run only uses what
+# is published in the Snap Store, on the chosen risk level.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "**.rst"
+  workflow_dispatch:
+    inputs:
+      risk:
+        description: "Risk level of every track on the upgrade path, e.g. 0.27/edge -> 0.28/edge -> 0.29/edge."
+        type: choice
+        options: [edge, beta, candidate, stable]
+        default: edge
+      tracks:
+        description: "Tracks to upgrade through, oldest first, comma-separated."
+        type: string
+        default: "0.27,0.28,0.29"
+
+concurrency:
+  # Manual runs with different inputs do not cancel each other.
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || '' }}
+  cancel-in-progress: true
+
+jobs:
+  upgrade:
+    runs-on: ${{ matrix.runs-on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runs-on: [[ubuntu-24.04], [self-hosted, jammy, ARM64]]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+
+      - name: Set up Terraform
+        run: sudo snap install terraform --classic
+
+      - name: Set up LXD
+        run: |
+          sudo snap install lxd --channel=5.21/stable
+          sudo lxd init --minimal
+          sudo chmod 666 /var/snap/lxd/common/lxd/unix.socket
+          lxc list
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install uv
+
+      - name: Build snap
+        id: build
+        if: github.event_name == 'pull_request'
+        uses: canonical/action-build@v1
+
+      - name: Use the built snap for the last track
+        if: github.event_name == 'pull_request'
+        env:
+          SNAP_PATH: ${{ steps.build.outputs.snap }}
+        run: |
+          set -eu
+          # Assign separately: a failing command substitution inside echo "$(...)"
+          # does not trip set -e.
+          resolved="$(realpath -e "$SNAP_PATH")"
+          echo "HEADSCALE_UPGRADE_SNAP=${resolved}" >> "$GITHUB_ENV"
+
+      # The inputs reach the suite as environment variables only; conftest.py
+      # validates them before any snap is installed.
+      - name: Run channel upgrade test
+        env:
+          HEADSCALE_UPGRADE_RISK: ${{ inputs.risk || 'edge' }}
+          HEADSCALE_UPGRADE_TRACKS: ${{ inputs.tracks || '0.27,0.28,0.29' }}
+        run: |
+          uv run --project tests/e2e pytest tests/e2e/test_upgrade.py \
+            -v -x --tb=native --log-cli-level=INFO -s
