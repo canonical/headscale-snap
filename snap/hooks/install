@@ -8,3 +8,6 @@ chmod 700 "$SNAP_COMMON/internal"
 if [ ! -e "$SNAP_COMMON/config.yaml" ]; then
     cp $SNAP/etc/default-config.yaml "$SNAP_COMMON/config.yaml"
 fi
+
+# Record the installed version for the post-refresh upgrade-path check.
+echo "$SNAP_VERSION" > "$SNAP_DATA/version"
