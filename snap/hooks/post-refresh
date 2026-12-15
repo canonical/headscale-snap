@@ -1,0 +1,53 @@
+#!/bin/sh -e
+
+# Headscale must be upgraded one minor version at a time (0.27 -> 0.28 -> 0.29):
+# https://headscale.net/stable/setup/upgrade/
+# This hook runs in the new revision before its service starts. Failing it makes
+# snapd undo the refresh, so a skipped minor version never touches the database.
+
+version_file="$SNAP_DATA/version"
+
+# Revisions installed before this hook existed have no version file. The revision
+# being refreshed from is still mounted next to this one, so take the newest version
+# among the other mounted revisions.
+previous_version() {
+    if [ -s "$version_file" ]; then
+        cat "$version_file"
+        return
+    fi
+    for snap_yaml in "$SNAP"/../*/meta/snap.yaml; do
+        revision=$(basename "$(dirname "$(dirname "$snap_yaml")")")
+        if [ "$revision" = current ] || [ "$revision" = "$SNAP_REVISION" ]; then
+            continue
+        fi
+        sed -n "s/^version: *['\"]\{0,1\}\([^'\"]*\).*/\1/p" "$snap_yaml"
+    done | sort -V | tail -n 1
+}
+
+previous=$(previous_version)
+old_major=$(echo "$previous" | cut -d . -f 1)
+old_minor=$(echo "$previous" | cut -d . -f 2)
+new_major=$(echo "$SNAP_VERSION" | cut -d . -f 1)
+new_minor=$(echo "$SNAP_VERSION" | cut -d . -f 2)
+
+is_number() {
+    case "$1" in
+        '' | *[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# Only judge plain X.Y versions within one major version. Upstream has not defined
+# an upgrade path across major versions.
+if is_number "$old_major" && is_number "$old_minor" \
+    && is_number "$new_major" && is_number "$new_minor" \
+    && [ "$old_major" = "$new_major" ] && [ "$new_minor" -gt $((old_minor + 1)) ]; then
+    next="$old_major.$((old_minor + 1))"
+    echo "Refusing to refresh headscale from $previous to $SNAP_VERSION: headscale must be" \
+        "upgraded one minor version at a time. Refresh to the $next track first, for example" \
+        "'snap refresh headscale --channel=$next/stable', then continue. See" \
+        "https://github.com/canonical/headscale-snap/blob/main/docs/release-procedure.md" >&2
+    exit 1
+fi
+
+echo "$SNAP_VERSION" > "$version_file"
