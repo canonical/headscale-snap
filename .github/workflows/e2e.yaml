@@ -1,0 +1,23 @@
+name: End-to-end tests
+
+# Builds this repository's snap and tests it with the other two snaps from
+# latest/edge. The suite lives in the repository named in "uses" below.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "**.rst"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    uses: canonical/tailscale-headscale-derper-test/.github/workflows/e2e.yaml@6f21a5dae9c6891f5489dfc787f0754a8556cb04 # v1.0.0
